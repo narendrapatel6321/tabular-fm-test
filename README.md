@@ -1,6 +1,6 @@
 # tabular-fm-test
 
-A small, plain-English experiment asking one practical question:
+A small, simple experiment asking one practical question:
 
 > **Can a tabular foundation model (`TabICLv2`) replace standard ML models on everyday spreadsheet-style data — where does it help today, how fast is it, and how does it age over 3 future months?**
 
