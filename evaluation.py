@@ -1,14 +1,81 @@
-"""Crossover plot of PR-AUC versus training window size across test windows."""
+"""Assumption-free evaluation metrics, Markdown table formatting, and crossover plotting."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
+from sklearn.metrics import average_precision_score, roc_auc_score, roc_curve
+
+# ---------------------------------------------------------------------------
+# Metrics and Markdown reporting
+# ---------------------------------------------------------------------------
+
+
+def recall_at_fpr(y_true: np.ndarray, y_score: np.ndarray, max_fpr: float = 0.01) -> float:
+    """Return the highest fraud recall achievable with false positive rate <= max_fpr."""
+    yt = np.asarray(y_true)
+    ys = np.asarray(y_score, dtype=float)
+    if yt.size == 0 or np.unique(yt).size < 2:
+        return float("nan")
+
+    fpr, tpr, _ = roc_curve(yt, ys)
+    valid = fpr <= max_fpr
+    if not np.any(valid):
+        return 0.0
+    return float(np.max(tpr[valid]))
+
+
+def evaluate_predictions(
+    y_true: np.ndarray,
+    y_score: np.ndarray,
+    predict_seconds: float,
+    max_fpr: float = 0.01,
+) -> dict[str, float]:
+    """Compute primary evaluation metrics (PR-AUC, speed) and secondary metrics."""
+    yt = np.asarray(y_true)
+    ys = np.asarray(y_score, dtype=float)
+    n_rows = int(yt.size)
+    speed = (float(predict_seconds) / n_rows * 1000.0) if n_rows > 0 else float("nan")
+
+    if n_rows == 0 or np.unique(yt).size < 2:
+        return {
+            "pr_auc": float("nan"),
+            "speed_s_per_1k": speed,
+            "recall_at_1pct_fpr": float("nan"),
+            "roc_auc": float("nan"),
+        }
+
+    return {
+        "pr_auc": float(average_precision_score(yt, ys)),
+        "speed_s_per_1k": speed,
+        "recall_at_1pct_fpr": recall_at_fpr(yt, ys, max_fpr=max_fpr),
+        "roc_auc": float(roc_auc_score(yt, ys)),
+    }
+
+
+def format_readme_table(results_df: pd.DataFrame) -> str:
+    """Render evaluation results as a Markdown summary table."""
+    header = (
+        "| Block | Model | Test Window | Device | Train Rows | PR-AUC | Speed (s/1k) | "
+        "Recall @ 1% FPR | ROC-AUC (footnote) | Notes |\n"
+        "|---|---|---|---|---:|---:|---:|---:|---:|---|"
+    )
+    lines = [header]
+    for _, row in results_df.iterrows():
+        notes = "" if pd.isna(row.get("notes")) else str(row.get("notes"))
+        lines.append(
+            f"| {row['block']} | {row['model']} | {row['test_window']} | {row['device']} | "
+            f"{int(row['n_train']):,} | {float(row['pr_auc']):.4f} | {float(row['speed_s_per_1k']):.3f} | "
+            f"{float(row['recall_at_1pct_fpr']):.4f} | {float(row['roc_auc']):.4f} | {notes} |"
+        )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Crossover chart plotting
+# ---------------------------------------------------------------------------
 
 # Colorblind-friendly model palette.
 _MODEL_STYLES: dict[str, dict[str, str]] = {
@@ -16,7 +83,6 @@ _MODEL_STYLES: dict[str, dict[str, str]] = {
     "XGBoost": {"color": "#1f77b4", "marker": "o", "linestyle": "-"},
     "LightGBM": {"color": "#2ca02c", "marker": "^", "linestyle": "-"},
     "TabPFN": {"color": "#d62728", "marker": "D", "linestyle": "-"},
-    "TabICLv2": {"color": "#9467bd", "marker": "v", "linestyle": "-"},
 }
 _FALLBACK_COLORS = ["#9467bd", "#ff7f0e", "#8c564b", "#17becf"]
 
@@ -29,13 +95,11 @@ def _speed_summary_note(results_df: pd.DataFrame) -> str:
     parts = [f"{r['model']} ({r['device']}): {r['speed_s_per_1k']:.2f}s/1k" for _, r in means.iterrows()]
     ratio_txt = ""
     xgb = means[means["model"] == "XGBoost"]
-    for fm_name in ("TabPFN", "TabICLv2"):
-        fm = means[means["model"] == fm_name]
-        if not fm.empty and not xgb.empty and float(xgb["speed_s_per_1k"].iloc[0]) > 0:
-            ratio = float(fm["speed_s_per_1k"].iloc[0]) / float(xgb["speed_s_per_1k"].iloc[0])
-            fm_dev = str(fm["device"].iloc[0])
-            ratio_txt = f"  |  {fm_name} avg is ~{ratio:.0f}x slower than XGBoost ({fm_dev} vs CPU noted)"
-            break
+    fm = means[means["model"] == "TabPFN"]
+    if not fm.empty and not xgb.empty and float(xgb["speed_s_per_1k"].iloc[0]) > 0:
+        ratio = float(fm["speed_s_per_1k"].iloc[0]) / float(xgb["speed_s_per_1k"].iloc[0])
+        fm_dev = str(fm["device"].iloc[0])
+        ratio_txt = f"  |  TabPFN avg is ~{ratio:.0f}x slower than XGBoost ({fm_dev} vs CPU noted)"
     return "Avg prediction speed — " + "  ·  ".join(parts) + ratio_txt
 
 
@@ -47,6 +111,11 @@ def plot_crossover_chart(
     subtitle: str = "PR-AUC as intact training history grows — tested on 3 separate future months (higher is better)",
 ) -> Path:
     """Save a multi-panel PR-AUC crossover plot across future test windows."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 

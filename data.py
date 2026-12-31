@@ -1,8 +1,9 @@
-"""Leakage-free Features B pipeline based on proven IEEE-CIS consensus families.
+"""Chronological Layout A splits and leakage-free Features B pipeline.
 
-Every statistic (rare-category map, frequency map, proxy UID aggregation, and
-categorical vocabulary) is fit strictly inside the passed training block.
-Raw TransactionDT, internal tx_day, and raw proxy uid are always dropped.
+Every cross-row statistic (rare-category map, frequency map, proxy UID
+aggregation, categorical vocabulary, and unsupervised column pruning) is fit
+strictly inside the passed training block. Raw TransactionDT, internal tx_day,
+and raw proxy uid are always dropped.
 """
 
 from __future__ import annotations
@@ -12,7 +13,144 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-# Consensus column groups from research_notes_2026-12-30.md.
+# ---------------------------------------------------------------------------
+# Chronological Layout A splits and intact growing training blocks
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TimeSplits:
+    """Five non-overlapping chronological slices: Train | Val | Test 1..3."""
+
+    train: pd.DataFrame
+    val: pd.DataFrame
+    tests: dict[str, pd.DataFrame]
+    day_bounds: dict[str, tuple[int, int]]
+
+
+def _integer_days(df: pd.DataFrame, dt_col: str) -> pd.Series:
+    return df[dt_col].astype("int64") // 86400
+
+
+def make_layout_a_splits(
+    df: pd.DataFrame,
+    train_days: int = 78,
+    val_days: int = 14,
+    test_days: int = 30,
+    dt_col: str = "TransactionDT",
+) -> TimeSplits:
+    """Split a transaction table into strict integer-day windows.
+
+    Layout A: Train | Val | Test 1 | Test 2 | Test 3 (remainder).
+    """
+    if train_days <= 0 or val_days <= 0 or test_days <= 0:
+        raise ValueError("train_days, val_days, and test_days must all be positive integers.")
+
+    sort_cols = [dt_col, "TransactionID"] if "TransactionID" in df.columns else [dt_col]
+    ordered = df.sort_values(sort_cols, kind="mergesort").reset_index(drop=True)
+    days = _integer_days(ordered, dt_col)
+
+    min_day = int(days.min())
+    max_day = int(days.max())
+    total_days = max_day - min_day + 1
+    needed_days = train_days + val_days + 2 * test_days + 1
+    if total_days < needed_days:
+        raise ValueError(
+            f"Dataset spans {total_days} days, need at least {needed_days} days "
+            f"for train_days={train_days}, val_days={val_days}, test_days={test_days}."
+        )
+
+    train_end = min_day + train_days
+    val_end = train_end + val_days
+    test1_end = val_end + test_days
+    test2_end = test1_end + test_days
+
+    raw_ranges = {
+        "Train": (min_day, train_end),
+        "Val": (train_end, val_end),
+        "Test 1": (val_end, test1_end),
+        "Test 2": (test1_end, test2_end),
+        "Test 3": (test2_end, max_day + 1),
+    }
+
+    parts: dict[str, pd.DataFrame] = {}
+    bounds: dict[str, tuple[int, int]] = {}
+    for name, (start, end) in raw_ranges.items():
+        mask = (days >= start) & (days < end)
+        part = ordered.loc[mask].reset_index(drop=True)
+        if part.empty:
+            raise ValueError(f"Split '{name}' ({start}..{end - 1}) is empty. Adjust day widths.")
+        parts[name] = part
+        bounds[name] = (start, end - 1)
+
+    return TimeSplits(
+        train=parts["Train"],
+        val=parts["Val"],
+        tests={
+            "Test 1": parts["Test 1"],
+            "Test 2": parts["Test 2"],
+            "Test 3": parts["Test 3"],
+        },
+        day_bounds=bounds,
+    )
+
+
+def make_train_blocks(
+    train_df: pd.DataFrame,
+    block_specs: list[tuple[str, int | None]] | None = None,
+    dt_col: str = "TransactionDT",
+) -> list[tuple[str, pd.DataFrame]]:
+    """Build intact chronological blocks ending at train_df's last day."""
+    specs = block_specs or [("1w", 7), ("2w", 14), ("1m", 30), ("full", None)]
+    days = _integer_days(train_df, dt_col)
+    max_day = int(days.max())
+
+    blocks: list[tuple[str, pd.DataFrame]] = []
+    for name, n_days in specs:
+        if n_days is None:
+            block = train_df.reset_index(drop=True)
+        else:
+            if n_days <= 0:
+                raise ValueError(f"Block '{name}' must have positive days or None, got {n_days}.")
+            start_day = max_day - n_days + 1
+            block = train_df.loc[days >= start_day].reset_index(drop=True)
+        if block.empty:
+            raise ValueError(f"Training block '{name}' is empty.")
+        blocks.append((name, block))
+    return blocks
+
+
+def summarize_splits(
+    splits: TimeSplits,
+    target_col: str = "isFraud",
+    dt_col: str = "TransactionDT",
+) -> pd.DataFrame:
+    """Return a plain summary table with rows, day range, and fraud rate per split."""
+    ordered = [("Train", splits.train), ("Val", splits.val), *splits.tests.items()]
+    rows = []
+    for name, part in ordered:
+        days = _integer_days(part, dt_col)
+        start_day = int(days.min())
+        end_day = int(days.max())
+        fraud_rate = float(part[target_col].mean()) if target_col in part.columns else float("nan")
+        rows.append(
+            {
+                "split": name,
+                "rows": len(part),
+                "start_day": start_day,
+                "end_day": end_day,
+                "n_days": end_day - start_day + 1,
+                "fraud_rate": fraud_rate,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# Leakage-free Features B pipeline
+# ---------------------------------------------------------------------------
+
+# Consensus IEEE-CIS column groups.
 # Optional missing columns are skipped cleanly so synthetic/subset tables work.
 BASE_NUM_COLS: list[str] = ["TransactionAmt", "dist1", "dist2"]
 BASE_CAT_COLS: list[str] = ["ProductCD", "card4", "card6"]
@@ -22,6 +160,8 @@ MATCH_COLS: list[str] = [f"M{i}" for i in range(1, 10)]
 HIGH_CARD_COLS: list[str] = ["card1", "card2", "card3", "card5", "addr1", "addr2", "P_emaildomain", "R_emaildomain"]
 ID_CLEAN_COLS: list[str] = ["id_30", "id_31", "DeviceInfo", "P_emaildomain", "R_emaildomain"]
 MISSING_FLAG_COLS: list[str] = ["dist1", "id_30", "DeviceInfo", "R_emaildomain"]
+
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
 
 
 @dataclass
@@ -64,58 +204,57 @@ def _make_uid(df: pd.DataFrame, d1n: pd.Series | None) -> pd.Series:
 
 def select_v_columns(
     train_df: pd.DataFrame,
-    corr_threshold: float = 0.85,
-    max_nan_frac: float = 0.95,
+    corr_threshold: float = 0.70,
+    max_nan_frac: float = 0.90,
+    max_dominant_frac: float = 0.995,
 ) -> list[str]:
-    """Prune redundant anonymized V* columns using ONLY train_df.
+    """Prune redundant or dead anonymized V* columns using ONLY train_df.
 
-    1. Drop columns with too many NaNs or constant values.
-    2. Group remaining V* columns by their exact missingness pattern.
-    3. Within each group, drop columns with |corr| > corr_threshold against a
-       kept column (keeping the higher-nunique column, tie-breaking by order).
+    1. Drop columns with too many NaNs, constant values, or near-constant values.
+    2. Compute pairwise |corr| across all surviving V* columns (not just exact
+       matching NaN masks, so near-duplicates with minor missingness differences
+       are still pruned).
+    3. Greedily drop columns with |corr| > corr_threshold against a kept column,
+       preferring lower NaN fraction, then higher nunique, then original order.
     """
     v_cols = [c for c in train_df.columns if c.startswith("V") and c[1:].isdigit()]
     if not v_cols:
         return []
 
-    kept: list[str] = []
-    groups: dict[int, list[str]] = {}
+    nan_frac_map: dict[str, float] = {}
     nunique_map: dict[str, int] = {}
+    col_pos = {c: i for i, c in enumerate(v_cols)}
+    candidates: list[str] = []
 
     for col in v_cols:
         series = train_df[col]
-        if float(series.isna().mean()) > max_nan_frac:
+        nan_frac = float(series.isna().mean())
+        if nan_frac > max_nan_frac:
             continue
-        nunique = int(series.nunique(dropna=True))
+        non_null = series.dropna()
+        nunique = int(non_null.nunique())
         if nunique <= 1:
             continue
-        nunique_map[col] = nunique
-        # Hash the boolean NaN mask so columns missing on the same rows group together.
-        mask_key = hash(series.isna().to_numpy().tobytes())
-        groups.setdefault(mask_key, []).append(col)
-
-    # Preserve original column index order for deterministic tie-breaking.
-    col_pos = {c: i for i, c in enumerate(v_cols)}
-
-    for group_cols in groups.values():
-        if len(group_cols) == 1:
-            kept.append(group_cols[0])
+        dominant_frac = float(non_null.value_counts(normalize=True).iloc[0])
+        if dominant_frac > max_dominant_frac:
             continue
+        nan_frac_map[col] = nan_frac
+        nunique_map[col] = nunique
+        candidates.append(col)
 
-        # Sort so highest unique count (then earliest column) is tried first.
-        ordered = sorted(group_cols, key=lambda c: (-nunique_map[c], col_pos[c]))
-        corr_matrix = train_df[ordered].corr().abs().fillna(0.0)
+    if len(candidates) <= 1:
+        return candidates
 
-        group_kept: list[str] = []
-        for col in ordered:
-            if all(float(corr_matrix.loc[col, prev]) <= corr_threshold for prev in group_kept):
-                group_kept.append(col)
-        kept.extend(group_kept)
+    # Prefer cleaner (fewer NaNs), richer (higher nunique), then earlier columns.
+    ordered = sorted(candidates, key=lambda c: (nan_frac_map[c], -nunique_map[c], col_pos[c]))
+    corr_matrix = train_df[ordered].corr().abs().fillna(0.0)
+
+    kept: list[str] = []
+    for col in ordered:
+        if all(float(corr_matrix.loc[col, prev]) <= corr_threshold for prev in kept):
+            kept.append(col)
 
     return sorted(kept, key=lambda c: col_pos[c])
-
-
-_FLOAT32_MAX = float(np.finfo(np.float32).max)
 
 
 def _to_float32_safe(s: pd.Series) -> pd.Series:
@@ -223,76 +362,45 @@ def _prepare_single_base(
     return out, uid
 
 
-def select_top_features(
+def select_unsupervised_columns(
     X_train: pd.DataFrame,
-    y_train: np.ndarray,
-    top_k: int,
-    cat_cols: list[str] | None = None,
-    random_state: int = 42,
+    max_nan_frac: float = 0.90,
+    max_dominant_frac: float = 0.995,
+    nan_exempt_cols: set[str] | None = None,
 ) -> list[str]:
-    """Rank and keep the top_k features using ONLY X_train and y_train.
+    """Keep informative columns using ONLY X_train (no target, no model bias).
 
-    Uses LightGBM gain importance when available (handles numeric, categorical,
-    and NaNs natively) and falls back to univariate association if LightGBM
-    cannot be loaded. Preserves original column order in the returned list.
+    Drops columns that are all-NaN, exceed max_nan_frac (unless exempted, e.g.
+    sparse identity columns carrying fraud signal), are constant, or have a
+    single non-missing value exceeding max_dominant_frac. Preserves column order.
     """
-    if top_k <= 0:
-        raise ValueError(f"top_k must be positive, got {top_k}.")
-    cols = list(X_train.columns)
-    if top_k >= len(cols):
-        return cols
+    exempt = set(ID_CLEAN_COLS) if nan_exempt_cols is None else set(nan_exempt_cols)
+    kept: list[str] = []
 
-    y = np.asarray(y_train)
-    if y.size == 0 or np.unique(y).size < 2:
-        return cols[:top_k]
+    for col in X_train.columns:
+        s = X_train[col]
+        is_cat = isinstance(s.dtype, pd.CategoricalDtype) or pd.api.types.is_string_dtype(s.dtype) or s.dtype == object
+        if is_cat:
+            as_str = s.astype("string")
+            is_missing = as_str.isna() | (as_str == "Missing")
+            nan_frac = float(is_missing.mean())
+            if col not in exempt and nan_frac > max_nan_frac:
+                continue
+            valid = as_str.loc[~is_missing]
+        else:
+            nan_frac = float(s.isna().mean())
+            if col not in exempt and nan_frac > max_nan_frac:
+                continue
+            valid = s.dropna()
 
-    scores: np.ndarray | None = None
-    try:
-        import lightgbm as lgb
+        if valid.empty or int(valid.nunique()) <= 1:
+            continue
+        dominant_frac = float(valid.value_counts(normalize=True).iloc[0])
+        if dominant_frac > max_dominant_frac:
+            continue
+        kept.append(col)
 
-        clf = lgb.LGBMClassifier(
-            n_estimators=100,
-            learning_rate=0.05,
-            num_leaves=31,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            importance_type="gain",
-            random_state=random_state,
-            n_jobs=-1,
-            verbose=-1,
-        )
-        clf.fit(X_train, y, categorical_feature=cat_cols or "auto")
-        scores = np.asarray(clf.booster_.feature_importance(importance_type="gain"), dtype=float)
-    except Exception:
-        scores = None
-
-    if scores is None or not np.any(scores > 0):
-        # Fallback: absolute Pearson correlation for numeric, target-rate range for categoricals.
-        y_f = y.astype(float)
-        y_centered = y_f - y_f.mean()
-        y_std = float(np.sqrt(np.mean(y_centered**2)))
-        cat_set = set(cat_cols or [])
-        fallback_scores = np.zeros(len(cols), dtype=float)
-        if y_std > 0:
-            for i, col in enumerate(cols):
-                s = X_train[col]
-                if col in cat_set or isinstance(s.dtype, pd.CategoricalDtype):
-                    rates = pd.Series(y_f, index=X_train.index).groupby(s, observed=True).mean()
-                    fallback_scores[i] = float(rates.max() - rates.min()) if len(rates) > 1 else 0.0
-                else:
-                    vals = pd.to_numeric(s, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
-                    mask = np.isfinite(vals)
-                    if mask.sum() > 2:
-                        v = vals[mask]
-                        v_std = float(v.std())
-                        if v_std > 0:
-                            cov = float(np.mean((v - v.mean()) * (y_f[mask] - y_f[mask].mean())))
-                            fallback_scores[i] = abs(cov / (v_std * y_std))
-        scores = fallback_scores
-
-    top_idx = np.argsort(-scores, kind="mergesort")[:top_k]
-    keep_set = {cols[i] for i in top_idx}
-    return [c for c in cols if c in keep_set]
+    return kept
 
 
 def build_features(
@@ -300,16 +408,21 @@ def build_features(
     val_df: pd.DataFrame,
     test_dfs: dict[str, pd.DataFrame],
     v_keep: list[str] | None = None,
-    corr_threshold: float = 0.85,
-    max_nan_frac: float = 0.95,
+    keep_cols: list[str] | None = None,
+    prune_unsupervised: bool = True,
+    corr_threshold: float = 0.70,
+    max_nan_frac: float = 0.90,
+    max_dominant_frac: float = 0.995,
     rare_min_count: int = 10,
-    top_k_features: int | None = None,
     dt_col: str = "TransactionDT",
     target_col: str = "isFraud",
 ) -> FeatureBundle:
     """Build leakage-free Features B matrices for Train, Val, and Test windows."""
     v_cols = list(v_keep) if v_keep is not None else select_v_columns(
-        train_df, corr_threshold=corr_threshold, max_nan_frac=max_nan_frac
+        train_df,
+        corr_threshold=corr_threshold,
+        max_nan_frac=max_nan_frac,
+        max_dominant_frac=max_dominant_frac,
     )
 
     tr, tr_uid = _prepare_single_base(train_df, v_cols, dt_col)
@@ -424,19 +537,22 @@ def build_features(
     del te_frames
 
     v_cols_used = [c for c in v_cols if c in all_cols]
-    if top_k_features is not None and top_k_features < len(all_cols):
-        if target_col not in train_df.columns:
-            raise KeyError(f"target_col '{target_col}' is required in train_df when top_k_features is set.")
-        kept_cols = select_top_features(
+    selected_cols: list[str] | None = None
+    if keep_cols is not None:
+        keep_set = set(keep_cols)
+        selected_cols = [c for c in all_cols if c in keep_set]
+    elif prune_unsupervised:
+        selected_cols = select_unsupervised_columns(
             tr_out,
-            train_df[target_col].to_numpy(),
-            top_k=top_k_features,
-            cat_cols=cat_cols,
+            max_nan_frac=max_nan_frac,
+            max_dominant_frac=max_dominant_frac,
         )
-        kept_set = set(kept_cols)
-        tr_out = tr_out[kept_cols]
-        va_out = va_out[kept_cols]
-        te_out = {name: df[kept_cols] for name, df in te_out.items()}
+
+    if selected_cols is not None:
+        kept_set = set(selected_cols)
+        tr_out = tr_out[selected_cols]
+        va_out = va_out[selected_cols]
+        te_out = {name: df[selected_cols] for name, df in te_out.items()}
         num_cols = [c for c in num_cols if c in kept_set]
         cat_cols = [c for c in cat_cols if c in kept_set]
         low_card_cat_cols = [c for c in low_card_cat_cols if c in kept_set]
