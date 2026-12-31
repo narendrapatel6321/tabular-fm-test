@@ -15,7 +15,8 @@ _MODEL_STYLES: dict[str, dict[str, str]] = {
     "Logistic": {"color": "#7f7f7f", "marker": "s", "linestyle": "--"},
     "XGBoost": {"color": "#1f77b4", "marker": "o", "linestyle": "-"},
     "LightGBM": {"color": "#2ca02c", "marker": "^", "linestyle": "-"},
-    "TabICLv2": {"color": "#d62728", "marker": "D", "linestyle": "-"},
+    "TabPFN": {"color": "#d62728", "marker": "D", "linestyle": "-"},
+    "TabICLv2": {"color": "#9467bd", "marker": "v", "linestyle": "-"},
 }
 _FALLBACK_COLORS = ["#9467bd", "#ff7f0e", "#8c564b", "#17becf"]
 
@@ -27,11 +28,14 @@ def _speed_summary_note(results_df: pd.DataFrame) -> str:
     means = results_df.groupby(["model", "device"], as_index=False)["speed_s_per_1k"].mean()
     parts = [f"{r['model']} ({r['device']}): {r['speed_s_per_1k']:.2f}s/1k" for _, r in means.iterrows()]
     ratio_txt = ""
-    tab = means[means["model"] == "TabICLv2"]
     xgb = means[means["model"] == "XGBoost"]
-    if not tab.empty and not xgb.empty and float(xgb["speed_s_per_1k"].iloc[0]) > 0:
-        ratio = float(tab["speed_s_per_1k"].iloc[0]) / float(xgb["speed_s_per_1k"].iloc[0])
-        ratio_txt = f"  |  TabICLv2 avg is ~{ratio:.0f}x slower than XGBoost (GPU vs CPU noted)"
+    for fm_name in ("TabPFN", "TabICLv2"):
+        fm = means[means["model"] == fm_name]
+        if not fm.empty and not xgb.empty and float(xgb["speed_s_per_1k"].iloc[0]) > 0:
+            ratio = float(fm["speed_s_per_1k"].iloc[0]) / float(xgb["speed_s_per_1k"].iloc[0])
+            fm_dev = str(fm["device"].iloc[0])
+            ratio_txt = f"  |  {fm_name} avg is ~{ratio:.0f}x slower than XGBoost ({fm_dev} vs CPU noted)"
+            break
     return "Avg prediction speed — " + "  ·  ".join(parts) + ratio_txt
 
 

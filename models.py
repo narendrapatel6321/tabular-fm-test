@@ -11,6 +11,7 @@ adapter class matching this protocol and call register_model(...).
 from __future__ import annotations
 
 import inspect
+import os
 from typing import Any, Callable, Protocol, runtime_checkable
 
 import numpy as np
@@ -323,10 +324,73 @@ class TabICLv2Adapter:
         return self._model.predict_proba(X)[:, 1].astype(float)
 
 
+class TabPFNAdapter:
+    """TabPFN API adapter via tabpfn-client (zero tuning; defaults to TabPFN-4)."""
+
+    def __init__(
+        self,
+        model_path: str | None = None,
+        n_estimators: int | None = None,
+        access_token: str | None = None,
+        random_state: int = 42,
+        extra_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        self.name = "TabPFN"
+        self.device = "API"
+        self.model_path = model_path
+        self.n_estimators = n_estimators
+        self.access_token = access_token
+        self.random_state = random_state
+        self.extra_kwargs = dict(extra_kwargs or {})
+        model_label = model_path or "default"
+        self.notes = f"zero-tuning, API, model={model_label}"
+        self._model: Any = None
+
+    def fit(
+        self,
+        X_train: pd.DataFrame,
+        y_train: np.ndarray,
+        X_val: pd.DataFrame,
+        y_val: np.ndarray,
+        num_cols: list[str],
+        cat_cols: list[str],
+        low_card_cat_cols: list[str],
+    ) -> "TabPFNAdapter":
+        del X_val, y_val, num_cols, cat_cols, low_card_cat_cols  # In-context learning uses Train only.
+        import tabpfn_client  # Lazy import.
+        from tabpfn_client import TabPFNClassifier
+
+        token = self.access_token or os.environ.get("TABPFN_TOKEN")
+        if token:
+            tabpfn_client.set_access_token(token)
+
+        sig_params = inspect.signature(TabPFNClassifier.__init__).parameters
+        kwargs: dict[str, Any] = {"random_state": self.random_state}
+        if self.model_path is not None:
+            kwargs["model_path"] = self.model_path
+        if self.n_estimators is not None:
+            kwargs["n_estimators"] = self.n_estimators
+        kwargs.update(self.extra_kwargs)
+
+        filtered = {k: v for k, v in kwargs.items() if k in sig_params}
+        self._model = TabPFNClassifier(**filtered)
+        self._model.fit(X_train, np.asarray(y_train))
+
+        applied = ", ".join(f"{k}={v}" for k, v in filtered.items() if k != "random_state")
+        self.notes = f"zero-tuning, API{', ' + applied if applied else ''}"
+        return self
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        if self._model is None:
+            raise RuntimeError("Call fit() before predict_proba().")
+        return self._model.predict_proba(X)[:, 1].astype(float)
+
+
 MODEL_REGISTRY: dict[str, Callable[[], ModelAdapter]] = {
     "Logistic": LogisticBaselineAdapter,
     "XGBoost": XGBoostAdapter,
     "LightGBM": LightGBMAdapter,
+    "TabPFN": TabPFNAdapter,
     "TabICLv2": TabICLv2Adapter,
 }
 
