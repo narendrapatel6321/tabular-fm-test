@@ -1,11 +1,11 @@
-"""Swappable model registry and adapters.
+"""Model registry and adapter interfaces.
 
-Every model follows the same tiny contract:
+Each adapter implements:
     fit(X_train, y_train, X_val, y_val, num_cols, cat_cols, low_card_cat_cols)
     predict_proba(X) -> 1-D numpy float array in [0, 1]
 
-To add or swap in another model (e.g., Mitra-v2, TabPFN, CatBoost), write one
-small wrapper class with those two methods and call register_model(...).
+To add or replace a model (e.g., Mitra-v2, TabPFN, CatBoost), implement an
+adapter class matching this protocol and call register_model(...).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 @runtime_checkable
 class ModelAdapter(Protocol):
-    """Minimal plug-and-play contract for any tabular binary classifier."""
+    """Protocol interface for tabular binary classifiers."""
 
     name: str
     device: str
@@ -45,7 +45,7 @@ class ModelAdapter(Protocol):
 
 
 class LogisticBaselineAdapter:
-    """Simple linear baseline with fair prep (median impute + scaling + one-hot)."""
+    """Logistic regression baseline with median imputation, scaling, and one-hot encoding."""
 
     def __init__(
         self,
@@ -63,6 +63,18 @@ class LogisticBaselineAdapter:
         self.notes = f"C={C}, class_weight={class_weight}"
         self._pipeline: Pipeline | None = None
         self._keep_cols: list[str] = []
+        self._usable_num: list[str] = []
+
+    def _select_input(self, X: pd.DataFrame) -> pd.DataFrame:
+        cols: dict[str, pd.Series] = {}
+        num_set = set(self._usable_num)
+        for col in self._keep_cols:
+            s = X[col]
+            if col in num_set and s.dtype != np.float32:
+                cols[col] = s.astype(np.float32, copy=False)
+            else:
+                cols[col] = s
+        return pd.DataFrame(cols, index=X.index)
 
     def fit(
         self,
@@ -78,6 +90,7 @@ class LogisticBaselineAdapter:
         # Drop numeric columns that are entirely NaN in this training block.
         usable_num = [c for c in num_cols if X_train[c].notna().any()]
         usable_low_cat = [c for c in low_card_cat_cols if c in X_train.columns]
+        self._usable_num = usable_num
         self._keep_cols = usable_num + usable_low_cat
 
         transformers: list[tuple[str, Any, list[str]]] = []
@@ -93,12 +106,12 @@ class LogisticBaselineAdapter:
             cat_pipe = Pipeline(
                 [
                     ("imputer", SimpleImputer(strategy="constant", fill_value="Missing")),
-                    ("onehot", OneHotEncoder(handle_unknown="ignore")),
+                    ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=True, dtype=np.float32)),
                 ]
             )
             transformers.append(("cat", cat_pipe, usable_low_cat))
 
-        prep = ColumnTransformer(transformers=transformers, remainder="drop")
+        prep = ColumnTransformer(transformers=transformers, remainder="drop", sparse_threshold=0.3)
         clf = LogisticRegression(
             C=self.C,
             max_iter=self.max_iter,
@@ -106,17 +119,17 @@ class LogisticBaselineAdapter:
             random_state=self.random_state,
         )
         self._pipeline = Pipeline([("prep", prep), ("clf", clf)])
-        self._pipeline.fit(X_train[self._keep_cols], np.asarray(y_train))
+        self._pipeline.fit(self._select_input(X_train), np.asarray(y_train))
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
         if self._pipeline is None:
             raise RuntimeError("Call fit() before predict_proba().")
-        return self._pipeline.predict_proba(X[self._keep_cols])[:, 1].astype(float)
+        return self._pipeline.predict_proba(self._select_input(X))[:, 1].astype(float)
 
 
 class XGBoostAdapter:
-    """XGBoost wrapper (lazy-imported so local CPU tests need no libomp)."""
+    """XGBoost adapter (lazy-imported to avoid requiring libomp for CPU-only tests)."""
 
     def __init__(
         self,
@@ -184,7 +197,7 @@ class XGBoostAdapter:
 
 
 class LightGBMAdapter:
-    """LightGBM wrapper (lazy-imported so local tests run cleanly)."""
+    """LightGBM adapter (lazy-imported to keep optional dependencies isolated)."""
 
     def __init__(
         self,
@@ -247,7 +260,7 @@ class LightGBMAdapter:
 
 
 class TabICLv2Adapter:
-    """TabICLv2 wrapper (zero tuning; exposes Colab T4 memory knobs)."""
+    """TabICLv2 adapter with configurable inference memory parameters."""
 
     def __init__(
         self,
@@ -319,7 +332,7 @@ MODEL_REGISTRY: dict[str, Callable[[], ModelAdapter]] = {
 
 
 def register_model(name: str, factory: Callable[[], ModelAdapter]) -> None:
-    """Register or replace a model factory by name (plug-and-play swap)."""
+    """Register or replace a model factory by name."""
     MODEL_REGISTRY[name] = factory
 
 

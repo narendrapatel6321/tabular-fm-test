@@ -115,6 +115,45 @@ def select_v_columns(
     return sorted(kept, key=lambda c: col_pos[c])
 
 
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def _to_float32_safe(s: pd.Series) -> pd.Series:
+    """Convert to numeric and downcast to float32 when finite values fit safely."""
+    num = pd.to_numeric(s, errors="coerce")
+    vals = num.to_numpy(dtype="float64", na_value=np.nan)
+    finite = np.isfinite(vals)
+    if finite.any() and float(np.abs(vals[finite]).max()) > _FLOAT32_MAX:
+        return num
+    return num.astype("float32")
+
+
+def _finalize_frame(
+    frame: pd.DataFrame,
+    all_cols: list[str],
+    num_col_set: set[str],
+    cat_specs: dict[str, tuple[pd.Index, pd.CategoricalDtype]],
+) -> pd.DataFrame:
+    """Build final defragmented frame with fixed categories and no infinities."""
+    final_cols: dict[str, pd.Series] = {}
+    for col in all_cols:
+        s = frame[col]
+        if col in cat_specs:
+            cats, cat_dtype = cat_specs[col]
+            cleaned = s if s.dtype == "string" else s.astype("string")
+            cleaned = cleaned.fillna("Missing")
+            final_cols[col] = cleaned.where(cleaned.isin(cats), "Other").astype(cat_dtype)
+        elif col in num_col_set and pd.api.types.is_float_dtype(s.dtype):
+            vals = s.to_numpy(dtype="float64", na_value=np.nan)
+            if np.isinf(vals).any():
+                final_cols[col] = s.mask(np.isinf(vals), np.nan)
+            else:
+                final_cols[col] = s
+        else:
+            final_cols[col] = s
+    return pd.DataFrame(final_cols, index=frame.index).reset_index(drop=True)
+
+
 def _prepare_single_base(
     df: pd.DataFrame,
     v_cols: list[str],
@@ -124,54 +163,61 @@ def _prepare_single_base(
     tx_dt = df[dt_col].astype("int64")
     tx_day = tx_dt // 86400
 
-    out = pd.DataFrame(index=df.index)
-    out["tx_hour"] = (tx_dt // 3600) % 24
-    out["tx_dow"] = tx_day % 7
+    cols: dict[str, pd.Series | np.ndarray] = {
+        "tx_hour": ((tx_dt // 3600) % 24).astype("int8"),
+        "tx_dow": (tx_day % 7).astype("int8"),
+    }
 
+    amt_raw: pd.Series | None = None
     for col in _present(df, BASE_NUM_COLS):
-        out[col] = pd.to_numeric(df[col], errors="coerce")
+        if col == "TransactionAmt":
+            amt_raw = pd.to_numeric(df[col], errors="coerce")
+            cols[col] = _to_float32_safe(amt_raw)
+        else:
+            cols[col] = _to_float32_safe(df[col])
 
-    if "TransactionAmt" in df.columns:
-        amt = pd.to_numeric(df["TransactionAmt"], errors="coerce")
-        out["TransactionAmt_log1p"] = np.log1p(amt.clip(lower=0.0))
-        out["TransactionAmt_cents"] = np.round((amt % 1.0) * 100.0)
+    if amt_raw is not None:
+        cols["TransactionAmt_log1p"] = _to_float32_safe(np.log1p(amt_raw.clip(lower=0.0)))
+        cols["TransactionAmt_cents"] = _to_float32_safe(np.round((amt_raw % 1.0) * 100.0))
 
     for col in _present(df, COUNT_COLS):
-        out[col] = pd.to_numeric(df[col], errors="coerce")
+        cols[col] = _to_float32_safe(df[col])
 
     # Normalize D* time deltas so they represent fixed past dates, not drifting counters.
+    tx_day_f = tx_day.astype("float64")
     for col in _present(df, D_COLS):
-        out[f"{col}n"] = tx_day.astype(float) - pd.to_numeric(df[col], errors="coerce")
+        cols[f"{col}n"] = _to_float32_safe(tx_day_f - pd.to_numeric(df[col], errors="coerce"))
 
     for col in _present(df, v_cols):
-        out[col] = pd.to_numeric(df[col], errors="coerce")
+        cols[col] = _to_float32_safe(df[col])
 
     # Keep raw high-card numeric columns where useful; text columns cleaned below.
     for col in _present(df, HIGH_CARD_COLS):
         if col in ID_CLEAN_COLS:
-            out[col] = _clean_text_series(df[col])
+            cols[col] = _clean_text_series(df[col])
         else:
-            out[col] = pd.to_numeric(df[col], errors="coerce")
+            cols[col] = _to_float32_safe(df[col])
 
     for col in _present(df, ["id_30", "id_31", "DeviceInfo"]):
-        out[col] = _clean_text_series(df[col])
+        cols[col] = _clean_text_series(df[col])
 
     for col in _present(df, BASE_CAT_COLS + MATCH_COLS):
-        out[col] = _clean_text_series(df[col])
+        cols[col] = _clean_text_series(df[col])
 
     # Missingness flags (missing identity/device info often correlates with fraud).
     id_cols_present = [c for c in df.columns if c.startswith("id_") or c == "DeviceInfo"]
     if id_cols_present:
-        out["has_identity"] = df[id_cols_present].notna().any(axis=1).astype("int8")
+        cols["has_identity"] = df[id_cols_present].notna().any(axis=1).astype("int8")
     else:
-        out["has_identity"] = np.int8(0)
+        cols["has_identity"] = np.zeros(len(df), dtype=np.int8)
 
     kept_raw_cols = [c for c in df.columns if c not in {dt_col, "TransactionID", "isFraud"}]
-    out["n_missing"] = df[kept_raw_cols].isna().sum(axis=1).astype("int32")
+    cols["n_missing"] = df[kept_raw_cols].isna().sum(axis=1).astype("int32")
 
     for col in _present(df, MISSING_FLAG_COLS):
-        out[f"{col}_isna"] = df[col].isna().astype("int8")
+        cols[f"{col}_isna"] = df[col].isna().astype("int8")
 
+    out = pd.DataFrame(cols, index=df.index)
     d1n = out["D1n"] if "D1n" in out.columns else None
     uid = _make_uid(df, d1n)
     return out, uid
@@ -195,7 +241,8 @@ def build_features(
 
     tr, tr_uid = _prepare_single_base(train_df, v_cols, dt_col)
     va, va_uid = _prepare_single_base(val_df, v_cols, dt_col)
-    te_pairs = {name: _prepare_single_base(tdf, v_cols, dt_col) for name, tdf in test_dfs.items()}
+    te_names = list(test_dfs.keys())
+    te_pairs = {name: _prepare_single_base(test_dfs[name], v_cols, dt_col) for name in te_names}
 
     # 1. Rare-category grouping (fit strictly on train block).
     clean_text_cols = _present(tr, ID_CLEAN_COLS)
@@ -208,22 +255,27 @@ def build_features(
         for t_df, _ in te_pairs.values():
             t_df[col] = t_df[col].where(t_df[col].isin(common), "Other")
 
+    # Collect all newly derived columns in dicts to avoid DataFrame fragmentation.
+    tr_new: dict[str, pd.Series] = {}
+    va_new: dict[str, pd.Series] = {}
+    te_new: dict[str, dict[str, pd.Series]] = {name: {} for name in te_names}
+
     # 2. Train-only frequency encoding for high-cardinality columns.
     high_card_present = _present(tr, HIGH_CARD_COLS)
     for col in high_card_present:
         freq_map = tr[col].value_counts(dropna=True)
         feat_name = f"{col}_freq"
-        tr[feat_name] = tr[col].map(freq_map).fillna(0).astype("float32")
-        va[feat_name] = va[col].map(freq_map).fillna(0).astype("float32")
-        for t_df, _ in te_pairs.values():
-            t_df[feat_name] = t_df[col].map(freq_map).fillna(0).astype("float32")
+        tr_new[feat_name] = tr[col].map(freq_map).fillna(0).astype("float32")
+        va_new[feat_name] = va[col].map(freq_map).fillna(0).astype("float32")
+        for name, (t_df, _) in te_pairs.items():
+            te_new[name][feat_name] = t_df[col].map(freq_map).fillna(0).astype("float32")
 
     # 3. Train-only proxy UID aggregations (raw uid is never added to output).
     uid_freq_map = tr_uid.value_counts()
-    tr["uid_freq"] = tr_uid.map(uid_freq_map).fillna(0).astype("float32")
-    va["uid_freq"] = va_uid.map(uid_freq_map).fillna(0).astype("float32")
-    for t_df, t_uid in te_pairs.values():
-        t_df["uid_freq"] = t_uid.map(uid_freq_map).fillna(0).astype("float32")
+    tr_new["uid_freq"] = tr_uid.map(uid_freq_map).fillna(0).astype("float32")
+    va_new["uid_freq"] = va_uid.map(uid_freq_map).fillna(0).astype("float32")
+    for name, (_, t_uid) in te_pairs.items():
+        te_new[name]["uid_freq"] = t_uid.map(uid_freq_map).fillna(0).astype("float32")
 
     agg_sources: list[tuple[str, str]] = [
         ("TransactionAmt", "amt"),
@@ -237,18 +289,37 @@ def build_features(
         mean_map = grouped.mean()
         std_map = grouped.std()
 
-        tr[f"uid_{alias}_mean"] = tr_uid.map(mean_map).astype("float32")
-        tr[f"uid_{alias}_std"] = tr_uid.map(std_map).astype("float32")
-        va[f"uid_{alias}_mean"] = va_uid.map(mean_map).astype("float32")
-        va[f"uid_{alias}_std"] = va_uid.map(std_map).astype("float32")
-        for t_df, t_uid in te_pairs.values():
-            t_df[f"uid_{alias}_mean"] = t_uid.map(mean_map).astype("float32")
-            t_df[f"uid_{alias}_std"] = t_uid.map(std_map).astype("float32")
+        tr_new[f"uid_{alias}_mean"] = tr_uid.map(mean_map).astype("float32")
+        tr_new[f"uid_{alias}_std"] = tr_uid.map(std_map).astype("float32")
+        va_new[f"uid_{alias}_mean"] = va_uid.map(mean_map).astype("float32")
+        va_new[f"uid_{alias}_std"] = va_uid.map(std_map).astype("float32")
+        for name, (_, t_uid) in te_pairs.items():
+            te_new[name][f"uid_{alias}_mean"] = t_uid.map(mean_map).astype("float32")
+            te_new[name][f"uid_{alias}_std"] = t_uid.map(std_map).astype("float32")
 
         if src_col == "TransactionAmt":
-            for frame in [tr, va, *[t for t, _ in te_pairs.values()]]:
-                denom = frame["uid_amt_mean"].replace(0.0, np.nan)
-                frame["uid_amt_ratio"] = (frame["TransactionAmt"] / denom).astype("float32")
+            tr_denom = tr_new["uid_amt_mean"].replace(0.0, np.nan)
+            tr_new["uid_amt_ratio"] = (tr["TransactionAmt"] / tr_denom).astype("float32")
+            va_denom = va_new["uid_amt_mean"].replace(0.0, np.nan)
+            va_new["uid_amt_ratio"] = (va["TransactionAmt"] / va_denom).astype("float32")
+            for name, (t_df, _) in te_pairs.items():
+                t_denom = te_new[name]["uid_amt_mean"].replace(0.0, np.nan)
+                te_new[name]["uid_amt_ratio"] = (t_df["TransactionAmt"] / t_denom).astype("float32")
+
+    # Release UID string series before assembling wide feature frames.
+    te_frames = {name: t_df for name, (t_df, _) in te_pairs.items()}
+    del tr_uid, va_uid, te_pairs
+
+    tr = pd.concat([tr, pd.DataFrame(tr_new, index=tr.index)], axis=1)
+    del tr_new
+    va = pd.concat([va, pd.DataFrame(va_new, index=va.index)], axis=1)
+    del va_new
+    for name in te_names:
+        te_frames[name] = pd.concat(
+            [te_frames[name], pd.DataFrame(te_new.pop(name), index=te_frames[name].index)],
+            axis=1,
+        )
+    del te_new
 
     # Determine column roles explicitly.
     low_card_cat_cols = _present(tr, BASE_CAT_COLS + MATCH_COLS)
@@ -256,31 +327,28 @@ def build_features(
     forbidden = {dt_col, "tx_day", "uid", "TransactionID", target_col}
     all_cols = [c for c in tr.columns if c not in forbidden]
     num_cols = [c for c in all_cols if c not in cat_cols]
+    num_col_set = set(num_cols)
 
     # Fix categorical vocabularies strictly from train_df (including "Other"/"Missing").
+    cat_specs: dict[str, tuple[pd.Index, pd.CategoricalDtype]] = {}
     for col in cat_cols:
-        cats = pd.Index(tr[col].astype("string").fillna("Missing").unique())
+        s = tr[col] if tr[col].dtype == "string" else tr[col].astype("string")
+        cats = pd.Index(s.fillna("Missing").unique())
         for fallback in ("Missing", "Other"):
             if fallback not in cats:
                 cats = cats.append(pd.Index([fallback]))
-        cat_dtype = pd.CategoricalDtype(categories=cats.tolist())
-        tr[col] = tr[col].astype("string").fillna("Missing").where(
-            tr[col].astype("string").fillna("Missing").isin(cats), "Other"
-        ).astype(cat_dtype)
-        va[col] = va[col].astype("string").fillna("Missing").where(
-            va[col].astype("string").fillna("Missing").isin(cats), "Other"
-        ).astype(cat_dtype)
-        for t_df, _ in te_pairs.values():
-            s = t_df[col].astype("string").fillna("Missing")
-            t_df[col] = s.where(s.isin(cats), "Other").astype(cat_dtype)
+        cat_specs[col] = (cats, pd.CategoricalDtype(categories=cats.tolist()))
 
-    # Clean infinities in numeric columns.
-    for frame in [tr, va, *[t for t, _ in te_pairs.values()]]:
-        frame[num_cols] = frame[num_cols].replace([np.inf, -np.inf], np.nan)
-
-    tr_out = tr[all_cols].reset_index(drop=True)
-    va_out = va[all_cols].reset_index(drop=True)
-    te_out = {name: t_df[all_cols].reset_index(drop=True) for name, (t_df, _) in te_pairs.items()}
+    # Finalize one frame at a time and release raw intermediate copies immediately.
+    tr_out = _finalize_frame(tr, all_cols, num_col_set, cat_specs)
+    del tr
+    va_out = _finalize_frame(va, all_cols, num_col_set, cat_specs)
+    del va
+    te_out = {
+        name: _finalize_frame(te_frames.pop(name), all_cols, num_col_set, cat_specs)
+        for name in te_names
+    }
+    del te_frames
 
     return FeatureBundle(
         X_train=tr_out,
