@@ -223,6 +223,78 @@ def _prepare_single_base(
     return out, uid
 
 
+def select_top_features(
+    X_train: pd.DataFrame,
+    y_train: np.ndarray,
+    top_k: int,
+    cat_cols: list[str] | None = None,
+    random_state: int = 42,
+) -> list[str]:
+    """Rank and keep the top_k features using ONLY X_train and y_train.
+
+    Uses LightGBM gain importance when available (handles numeric, categorical,
+    and NaNs natively) and falls back to univariate association if LightGBM
+    cannot be loaded. Preserves original column order in the returned list.
+    """
+    if top_k <= 0:
+        raise ValueError(f"top_k must be positive, got {top_k}.")
+    cols = list(X_train.columns)
+    if top_k >= len(cols):
+        return cols
+
+    y = np.asarray(y_train)
+    if y.size == 0 or np.unique(y).size < 2:
+        return cols[:top_k]
+
+    scores: np.ndarray | None = None
+    try:
+        import lightgbm as lgb
+
+        clf = lgb.LGBMClassifier(
+            n_estimators=100,
+            learning_rate=0.05,
+            num_leaves=31,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            importance_type="gain",
+            random_state=random_state,
+            n_jobs=-1,
+            verbose=-1,
+        )
+        clf.fit(X_train, y, categorical_feature=cat_cols or "auto")
+        scores = np.asarray(clf.booster_.feature_importance(importance_type="gain"), dtype=float)
+    except Exception:
+        scores = None
+
+    if scores is None or not np.any(scores > 0):
+        # Fallback: absolute Pearson correlation for numeric, target-rate range for categoricals.
+        y_f = y.astype(float)
+        y_centered = y_f - y_f.mean()
+        y_std = float(np.sqrt(np.mean(y_centered**2)))
+        cat_set = set(cat_cols or [])
+        fallback_scores = np.zeros(len(cols), dtype=float)
+        if y_std > 0:
+            for i, col in enumerate(cols):
+                s = X_train[col]
+                if col in cat_set or isinstance(s.dtype, pd.CategoricalDtype):
+                    rates = pd.Series(y_f, index=X_train.index).groupby(s, observed=True).mean()
+                    fallback_scores[i] = float(rates.max() - rates.min()) if len(rates) > 1 else 0.0
+                else:
+                    vals = pd.to_numeric(s, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+                    mask = np.isfinite(vals)
+                    if mask.sum() > 2:
+                        v = vals[mask]
+                        v_std = float(v.std())
+                        if v_std > 0:
+                            cov = float(np.mean((v - v.mean()) * (y_f[mask] - y_f[mask].mean())))
+                            fallback_scores[i] = abs(cov / (v_std * y_std))
+        scores = fallback_scores
+
+    top_idx = np.argsort(-scores, kind="mergesort")[:top_k]
+    keep_set = {cols[i] for i in top_idx}
+    return [c for c in cols if c in keep_set]
+
+
 def build_features(
     train_df: pd.DataFrame,
     val_df: pd.DataFrame,
@@ -231,6 +303,7 @@ def build_features(
     corr_threshold: float = 0.85,
     max_nan_frac: float = 0.95,
     rare_min_count: int = 10,
+    top_k_features: int | None = None,
     dt_col: str = "TransactionDT",
     target_col: str = "isFraud",
 ) -> FeatureBundle:
@@ -350,6 +423,25 @@ def build_features(
     }
     del te_frames
 
+    v_cols_used = [c for c in v_cols if c in all_cols]
+    if top_k_features is not None and top_k_features < len(all_cols):
+        if target_col not in train_df.columns:
+            raise KeyError(f"target_col '{target_col}' is required in train_df when top_k_features is set.")
+        kept_cols = select_top_features(
+            tr_out,
+            train_df[target_col].to_numpy(),
+            top_k=top_k_features,
+            cat_cols=cat_cols,
+        )
+        kept_set = set(kept_cols)
+        tr_out = tr_out[kept_cols]
+        va_out = va_out[kept_cols]
+        te_out = {name: df[kept_cols] for name, df in te_out.items()}
+        num_cols = [c for c in num_cols if c in kept_set]
+        cat_cols = [c for c in cat_cols if c in kept_set]
+        low_card_cat_cols = [c for c in low_card_cat_cols if c in kept_set]
+        v_cols_used = [c for c in v_cols_used if c in kept_set]
+
     return FeatureBundle(
         X_train=tr_out,
         X_val=va_out,
@@ -357,5 +449,5 @@ def build_features(
         num_cols=num_cols,
         cat_cols=cat_cols,
         low_card_cat_cols=low_card_cat_cols,
-        v_cols_used=[c for c in v_cols if c in all_cols],
+        v_cols_used=v_cols_used,
     )
