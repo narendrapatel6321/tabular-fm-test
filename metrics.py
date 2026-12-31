@@ -27,7 +27,7 @@ def evaluate_predictions(
     predict_seconds: float,
     max_fpr: float = 0.01,
 ) -> dict[str, float]:
-    """Compute primary metrics (PR-AUC, Speed) and README backup metrics."""
+    """Compute primary evaluation metrics (PR-AUC, speed) and secondary metrics."""
     yt = np.asarray(y_true)
     ys = np.asarray(y_score, dtype=float)
     n_rows = int(yt.size)
@@ -50,7 +50,7 @@ def evaluate_predictions(
 
 
 def format_readme_table(results_df: pd.DataFrame) -> str:
-    """Render a clean Markdown backup table for README.md."""
+    """Render evaluation results as a Markdown summary table."""
     header = (
         "| Block | Model | Test Window | Device | Train Rows | PR-AUC | Speed (s/1k) | "
         "Recall @ 1% FPR | ROC-AUC (footnote) | Notes |\n"

@@ -1,4 +1,4 @@
-"""One clean, readable LinkedIn chart: PR-AUC vs training size across Test 1-3."""
+"""Crossover plot of PR-AUC versus training window size across test windows."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 
-# Colorblind-friendly palette with crisp visual separation.
+# Colorblind-friendly model palette.
 _MODEL_STYLES: dict[str, dict[str, str]] = {
     "Logistic": {"color": "#7f7f7f", "marker": "s", "linestyle": "--"},
     "XGBoost": {"color": "#1f77b4", "marker": "o", "linestyle": "-"},
@@ -21,7 +21,7 @@ _FALLBACK_COLORS = ["#9467bd", "#ff7f0e", "#8c564b", "#17becf"]
 
 
 def _speed_summary_note(results_df: pd.DataFrame) -> str:
-    """Plain-English footer note comparing TabICLv2 vs XGBoost speed if both exist."""
+    """Format footer text comparing average prediction speed across models."""
     if "model" not in results_df.columns or "speed_s_per_1k" not in results_df.columns:
         return ""
     means = results_df.groupby(["model", "device"], as_index=False)["speed_s_per_1k"].mean()
@@ -42,7 +42,7 @@ def plot_crossover_chart(
     title: str = "When Do Tabular Foundation Models Beat Standard ML?",
     subtitle: str = "PR-AUC as intact training history grows — tested on 3 separate future months (higher is better)",
 ) -> Path:
-    """Save a crisp 3-panel LinkedIn-ready crossover + aging chart."""
+    """Save a multi-panel PR-AUC crossover plot across future test windows."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 

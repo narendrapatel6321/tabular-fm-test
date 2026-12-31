@@ -1,1 +1,1 @@
-"""Simple, swappable benchmark comparing TabICLv2 vs standard ML on time splits."""
+"""Modular benchmark comparing TabICLv2 against standard ML baselines on time splits."""
